@@ -32,18 +32,6 @@ This guide is opinionated and follows the principles of Clean Architecture and E
     *   Service Layer
     *   Entrypoint Layer (FastAPI)
     *   Bootstrapping and Dependency Injection
-6.  **Part 6: Testing Strategy**
-    *   Unit Tests
-    *   Integration Tests
-    *   Functional Tests
-    *   End-to-End (E2E) Tests
-7.  **Part 7: Configuration and Dependencies**
-    *   Environment Variables
-    *   Dependency Management
-8.  **Part 8: How to Run the Application and Tests**
-    *   Running the Application
-    *   Running the Tests
-
 ---
 
 ## Introduction to DDD
@@ -277,16 +265,16 @@ class AbstractUnitOfWork(abc.ABC):
 When a piece of domain logic doesn't naturally fit within an Entity or Value Object, we can use a Domain Service.
 
 -   **Purpose:** To encapsulate domain logic that involves multiple entities or is not a direct responsibility of a single object.
--   **Characteristics:** Services are stateless and their methods should focus on domain operations, not technical ones.
+-   **Characteristics:** Services are stateless and their methods should focus on domain operations, not technical ones. In our implementation, we use a `ProductService` class to group related use cases.
 
 ```python
-# Example: A service to calculate the total price of an order
-from . import model
+# In src/service_layer/handlers.py
+class ProductService:
+    def __init__(self, uow: unit_of_work.AbstractUnitOfWork):
+        self.uow = uow
 
-class PricingService:
-    def calculate_total_price(self, order: model.Order) -> float:
-        # Complex pricing logic that involves multiple products
-        ...
+    def allocate(self, order_id: str, sku: str, qty: int) -> str:
+        # ... implementation ...
 ```
 ---
 ## Part 3: Event-Driven Architecture
@@ -393,304 +381,100 @@ We organize the code by architectural layers to enforce separation of concerns.
 
 ```
 src/
-├── domain/                  # PURE LOGIC (No database, no API imports)
+├── domain/
 │   ├── model.py             # Aggregates, Entities, Value Objects
-│   └── events.py            # Domain Events
+│   ├── events.py            # Domain Events
+│   └── commands.py          # Command objects (data-only)
 │
-├── adapters/                # INFRASTRUCTURE (The "plumbing")
-│   ├── repository.py        # Abstract & SQL/ORM Implementation
-│   ├── orm.py               # SQLAlchemy mapping configuration
-│   └── redis_event_publisher.py # Example of an external event publisher
+├── adapters/
+│   ├── repository.py        # Repository pattern implementation
+│   ├── orm.py               # SQLAlchemy ORM mapping
+│   └── redis_event_publisher.py # Publishes events to Redis
 │
-├── service_layer/           # ORCHESTRATION (The "glue")
-│   ├── unit_of_work.py      # Transaction management
-│   ├── messagebus.py        # Routes Commands/Events to Handlers
-│   └── handlers.py          # The use case implementations
+├── service_layer/
+│   ├── handlers.py          # Use case implementations & event handlers
+│   ├── unit_of_work.py      # Unit of Work pattern for transactions
+│   └── messagebus.py        # Dispatches events to handlers
 │
-├── entrypoints/             # THE EDGE (Inputs)
-│   ├── fastapi_app.py       # FastAPI Application
-│   └── consumer.py          # Example external event consumer
+├── entrypoints/
+│   ├── fastapi_app.py       # FastAPI application
+│   └── consumer.py          # Listens for and handles events from Redis
 │
-├── bootstrap.py             # CONFIGURATION (Dependency Injection)
-└── config.py                # Environment variables
+├── bootstrap.py             # Wires up the application dependencies
+└── config.py                # Configuration settings
 ```
 
-### 2. Full Implementation Example
+### 2. Implementation Highlights
 
-Here is a more detailed look at the key files in the implementation.
+Here is a simplified look at the key structural components of our refined architecture.
 
-#### `src/domain/model.py`
+#### Service Layer (`src/service_layer/handlers.py`)
+The `ProductService` orchestrates the use cases. It uses the Unit of Work to manage transactions and does not know about the message bus.
 
 ```python
-# (Includes the Product, Batch, and OrderLine classes from Part 1)
-# The domain model is pure and has no external dependencies.
+# src/service_layer/handlers.py
+
+class ProductService:
+    def __init__(self, uow: unit_of_work.AbstractUnitOfWork):
+        self.uow = uow
+
+    def allocate(self, order_id: str, sku: str, qty: int) -> str:
+        line = model.OrderLine(order_id, sku, qty)
+        with self.uow:
+            product = self.uow.products.get(sku=line.sku)
+            batchref = product.allocate(line) # This creates domain events
+            self.uow.commit() # UoW publishes events on commit
+            return batchref
 ```
 
-#### `src/adapters/repository.py`
+#### Unit of Work (`src/service_layer/unit_of_work.py`)
+The Unit of Work is now responsible for publishing events to the message bus *after* a successful commit, ensuring transactional integrity.
 
 ```python
-import abc
-from src.domain import model
-
-class AbstractProductRepository(abc.ABC):
-    @abc.abstractmethod
-    def add(self, product: model.Product):
-        raise NotImplementedError
-
-    @abc.abstractmethod
-    def get(self, sku: str) -> model.Product:
-        raise NotImplementedError
-
-class SqlAlchemyProductRepository(AbstractProductRepository):
-    def __init__(self, session):
-        self.session = session
-
-    def add(self, product):
-        self.session.add(product)
-
-    def get(self, sku):
-        return self.session.query(model.Product).filter_by(sku=sku).first()
-```
-
-#### `src/service_layer/unit_of_work.py`
-
-```python
-import abc
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from src.adapters import repository
-from src import config
-
-class AbstractUnitOfWork(abc.ABC):
-    products: repository.AbstractProductRepository
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        self.rollback()
-
-    def collect_new_events(self):
-        for product in self.products.seen:
-            while product.events:
-                yield product.events.pop(0)
-
-    @abc.abstractmethod
-    def commit(self):
-        raise NotImplementedError
-
-    @abc.abstractmethod
-    def rollback(self):
-        raise NotImplementedError
+# src/service_layer/unit_of_work.py
 
 class SqlAlchemyUnitOfWork(AbstractUnitOfWork):
-    def __init__(self, session_factory=None):
-        self.session_factory = session_factory or sessionmaker(bind=create_engine(config.get_postgres_uri()))
-
-    def __enter__(self):
-        self.session = self.session_factory()
-        self.products = repository.SqlAlchemyProductRepository(self.session)
-        return super().__enter__()
-
-    def __exit__(self, *args):
-        super().__exit__(*args)
-        self.session.close()
+    def __init__(self, session_factory, bus: messagebus.MessageBus):
+        self.session_factory = session_factory
+        self.bus = bus
 
     def commit(self):
         self.session.commit()
+        self.publish_events()
 
-    def rollback(self):
-        self.session.rollback()
+    def publish_events(self):
+        for product in self.products.seen:
+            while product.events:
+                self.bus.handle(product.events.pop(0))
 ```
 
-#### `src/service_layer/handlers.py`
+#### Message Bus (`src/service_layer/messagebus.py`)
+The message bus is now simpler. It only handles events and dispatches them to the appropriate handlers.
 
 ```python
-from src.domain import model, events
-from src.service_layer import unit_of_work
+# src/service_layer/messagebus.py
 
-class InvalidSku(Exception):
-    pass
+class MessageBus:
+    def __init__(self, uow, event_handlers):
+        self.uow = uow
+        self.event_handlers = event_handlers
 
-def allocate(
-    order_id: str, sku: str, qty: int,
-    uow: unit_of_work.AbstractUnitOfWork,
-) -> str:
-    line = model.OrderLine(order_id, sku, qty)
-    with uow:
-        product = uow.products.get(sku=line.sku)
-        if product is None:
-            raise InvalidSku(f"Invalid sku {line.sku}")
-        batchref = product.allocate(line)
-        uow.commit()
-        return batchref
-
-# Example of an event handler
-def send_out_of_stock_notification(
-    event: events.OutOfStock,
-    # In a real app, this would be an abstract email/notification service
-    notifications: "AbstractNotifications",
-):
-    notifications.send("stock@made.com", f"Out of stock for {event.sku}")
+    def handle(self, event: events.Event):
+        for handler in self.event_handlers[type(event)]:
+            handler(event)
 ```
 
-#### `src/entrypoints/fastapi_app.py`
+#### Entrypoints (`fastapi_app.py` and `consumer.py`)
+The API (`fastapi_app.py`) interacts with the `ProductService`, while the `consumer.py` runs in a separate process, listening for events published to Redis.
 
 ```python
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-from src.service_layer import handlers, unit_of_work
-from src.domain import model
-
-app = FastAPI()
-
-class OrderLine(BaseModel):
-    order_id: str
-    sku: str
-    qty: int
-
+# src/entrypoints/fastapi_app.py
 @app.post("/allocate", status_code=202)
-def allocate_endpoint(line: OrderLine):
-    try:
-        uow = unit_of_work.SqlAlchemyUnitOfWork()
-        batchref = handlers.allocate(line.order_id, line.sku, line.qty, uow)
-        return {"batchref": batchref}
-    except (model.OutOfStock, handlers.InvalidSku) as e:
-        raise HTTPException(status_code=400, detail=str(e))
----
+def allocate_endpoint(line: OrderLine, service: ProductService):
+    batchref = service.allocate(line.order_id, line.sku, line.qty)
+    return {"batchref": batchref}
 
-## Part 6: Testing Strategy
-
-Testing is a critical part of a DDD application. The layered architecture makes the system highly testable.
-
-### 1. Unit Tests
-
--   **Target:** The Domain Layer (`domain/`).
--   **Characteristics:** These tests are fast, isolated, and have no external dependencies (no database, no network). They verify that the core business logic in your entities and value objects is correct.
-
-```python
-# tests/unit/test_product.py
-from src.domain import model
-
-def test_product_allocation_reduces_availability():
-    batch = model.Batch("batch-001", "SMALL-TABLE", qty=20)
-    product = model.Product(sku="SMALL-TABLE", batches=[batch])
-    line = model.OrderLine("order-ref", "SMALL-TABLE", 2)
-
-    product.allocate(line)
-
-    assert batch.available_quantity == 18
+# src/entrypoints/consumer.py
+def handle_out_of_stock(event: events.OutOfStock):
+    print(f"Out of stock event received for SKU: {event.sku}")
 ```
-
-### 2. Integration Tests
-
--   **Target:** The Service Layer and Adapter Layer (`service_layer/` and `adapters/`).
--   **Characteristics:** These tests verify that our application services work correctly with the infrastructure, like the database. They are slower than unit tests as they involve real infrastructure components.
-
-```python
-# tests/integration/test_repository.py
-def test_repository_can_save_a_batch(session):
-    batch = model.Batch("batch-001", "GENERIC-SOFA", 100)
-
-    repo = repository.SqlAlchemyProductRepository(session)
-    repo.add(batch)
-    session.commit()
-
-    rows = list(session.execute('SELECT reference, sku, _purchased_quantity FROM "batches"'))
-    assert rows == [("batch-001", "GENERIC-SOFA", 100)]
-```
-
-### 3. Functional Tests
-
--   **Target:** The Service Layer handlers (`service_layer/handlers.py`).
--   **Characteristics:** These tests are designed to check the behavior of our application's features or use cases. They test the service layer in isolation from the web entrypoint but with a real database. This gives us high confidence that our business logic is correct without the overhead of HTTP requests.
-
-```python
-# tests/functional/test_services.py
-def test_allocate_returns_allocation(session):
-    uow = unit_of_work.SqlAlchemyUnitOfWork(session)
-    handlers.add_batch("batch-001", "LARGE-MIRROR", 100, uow)
-    result = handlers.allocate("order-001", "LARGE-MIRROR", 10, uow)
-    assert result == "batch-001"
-```
-
-### 4. End-to-End (E2E) Tests
-
--   **Target:** The Entrypoint Layer (`entrypoints/`).
--   **Characteristics:** These tests drive the application through its UI (in this case, the FastAPI HTTP endpoints). They are the slowest and most brittle but provide the highest confidence that the system works as a whole. **Crucially, E2E tests should run against a real, isolated test database, not a mock.** This ensures that we are testing the full integration of our application with its infrastructure.
-
-```python
-# tests/e2e/test_api.py
-import pytest
-from fastapi.testclient import TestClient
-from src.entrypoints.fastapi_app import app
-
-client = TestClient(app)
-
-def test_happy_path_returns_202_and_batch_ref():
-    response = client.post(
-        "/allocate",
-        json={"order_id": "order-123", "sku": "GENERIC-SOFA", "qty": 10},
-    )
-    assert response.status_code == 202
-    assert "batchref" in response.json()
-```
----
-## Part 7: Configuration and Dependencies
-
-### 1. Environment Variables
-
-We use a `config.py` module to fetch configuration from environment variables. This is a best practice for separating configuration from code. For local development, you can use a `.env` file.
-
-**`.env` file example:**
-```
-POSTGRES_USER=user
-POSTGRES_PASSWORD=password
-POSTGRES_DB=allocations
-POSTGRES_HOST=localhost
-```
-
-### 2. Dependency Management
-
-All Python dependencies should be listed in a `requirements.txt` file.
-
-**`requirements.txt`:**
-```
-fastapi
-uvicorn
-sqlalchemy
-psycopg2-binary
-python-dotenv
-pydantic
-```
----
-## Part 8: How to Run the Application and Tests
-
-### 1. Running the Application
-
-1.  **Set up the environment:**
-    ```bash
-    python3 -m venv .venv
-    source .venv/bin/activate
-    ```
-2.  **Install dependencies:**
-    ```bash
-    pip install -r requirements.txt
-    ```
-3.  **Run the FastAPI server:**
-    ```bash
-    uvicorn src.entrypoints.fastapi_app:app --reload
-    ```
-
-### 2. Running the Tests
-
-We use `pytest` to run our tests.
-
-1.  **Install testing dependencies:**
-    ```bash
-    pip install pytest
-    ```
-2.  **Run the test suite:**
-    ```bash
-    pytest
-    ```
